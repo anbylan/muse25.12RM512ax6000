@@ -1,1 +1,485 @@
+# Redmi AX6000（512MB 闪存 / 2GB 内存硬改机）
+# ImmortalWrt 25.12 闭源驱动（chasey-dev/immortalwrt-mt798x-rebase）/ 490M UBI 分区
+# 插件：OpenClash、OAF、UPnP、定时重启、Argon 主题、文件管理器、iStore、ddns-go、ttyd
+# 硬件加速：HNAT + WED/WARP，默认开启软件 + 硬件 Flow Offload
+#
+# 适用前提（不满足就不要刷产物）：
+#   1. 机器已硬改 512MB SPI NAND（原厂 128MB 闪存不能用）；
+#   2. 已刷入提供 512rom-490m 分区布局的 U-Boot，且刷机时选该布局；
+#   3. 只刷产物里的 *squashfs-sysupgrade.* 文件，不要刷 initramfs / factory。
+#
+# 使用方法：把本文件放到你仓库的 .github/workflows/ 目录下，
+# 然后在 Actions 页面手动 Run workflow。
+
+name: Build Redmi AX6000 25.12 Closed 490M
+
+on:
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+concurrency:
+  group: build-ax6000-490m
+  cancel-in-progress: false
+
+env:
+  REPO_URL: https://github.com/chasey-dev/immortalwrt-mt798x-rebase
+  REPO_BRANCH: "25.12"
+  CONFIG_FILE: mt7986-ax6000.config
+  TZ: Asia/Shanghai
+  CCACHE_DIR: /home/runner/.ccache
+
+jobs:
+  build:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 350
+    steps:
+      - name: Checkout
+        uses: actions/checkout@v4
+
+      - name: Free disk space
+        run: |
+          sudo rm -rf /usr/share/dotnet /usr/local/lib/android /opt/ghc \
+            /usr/local/share/boost /opt/hostedtoolcache/CodeQL || true
+          df -h /
+
+      - name: Initialize environment
+        run: |
+          sudo timedatectl set-timezone "$TZ" || true
+          sudo apt-get update -y
+          sudo apt-get install -y \
+            build-essential clang flex bison g++ gawk gcc-multilib g++-multilib \
+            gettext git libncurses-dev libssl-dev python3-setuptools python3-dev \
+            rsync swig unzip zlib1g-dev file wget curl ccache libelf-dev zstd
+
+      - name: Restore ccache
+        uses: actions/cache@v4
+        with:
+          path: ~/.ccache
+          key: ccache-ax6000-25.12-${{ github.run_id }}
+          restore-keys: |
+            ccache-ax6000-25.12-
+
+      - name: Clone source
+        run: |
+          set -euo pipefail
+          git clone --depth=1 --single-branch -b "$REPO_BRANCH" "$REPO_URL" openwrt
+          cd openwrt
+          echo "源码 commit: $(git rev-parse HEAD)"
+          test -f "defconfig/$CONFIG_FILE" || {
+            echo "::error::找不到 defconfig/$CONFIG_FILE，上游仓库结构可能变了"
+            ls defconfig/ || true
+            exit 1
+          }
+
+      # 只在上游 feeds.conf.default 后面追加，不覆盖上游自己的 feed 定义
+      # （覆盖会丢掉闭源驱动相关的 feed 配置）。
+      - name: Add custom feeds
+        working-directory: openwrt
+        run: |
+          set -euo pipefail
+          add_feed() {
+            local name="$1"; shift
+            if grep -Eq "^src-[a-z]+[[:space:]]+${name}[[:space:]]" feeds.conf.default; then
+              echo "feed $name 上游已有，跳过"
+            else
+              echo "src-git $name $*" >> feeds.conf.default
+              echo "feed $name 已追加"
+            fi
+          }
+          # 只加必需的三个 feed：OpenClash、iStore、ddns-go。
+          # 不加 nas/nas_luci（那是 QuickStart 用的，已明确不要，
+          # 多加 feed 只会增加同名包冲突的概率）。
+          add_feed openclash "https://github.com/vernesong/OpenClash.git;dev"
+          add_feed istore    "https://github.com/linkease/istore.git;main"
+          add_feed ddnsgo    "https://github.com/sirpdboy/luci-app-ddns-go.git;main"
+          echo "===== feeds.conf.default ====="
+          cat feeds.conf.default
+
+      - name: Update and install feeds
+        working-directory: openwrt
+        run: |
+          set -euo pipefail
+          ./scripts/feeds update -a
+          ./scripts/feeds install -a
+
+      # OAF 官方推荐的集成方式是克隆到 package/ 下，而不是当 feed 用。
+      # 注意：老版本 OAF（如 4.x）不支持 25.12 的 6.12 内核，
+      # 这里锁定适配新内核的 v7.0.1，避免 master 浮动导致某天突然编不过。
+      # Argon 不再加第三方 feed：25.12 的主题已内置配置功能，
+      # 旧的 luci-app-argon-config 与新版主题文件冲突，故只选 luci-theme-argon。
+      - name: Add local package (OAF)
+        working-directory: openwrt
+        run: |
+          set -euo pipefail
+          git clone --depth=1 --branch v7.0.1 \
+            https://github.com/destan19/OpenAppFilter.git package/OpenAppFilter
+          echo "OpenAppFilter: $(git -C package/OpenAppFilter rev-parse HEAD)"
+
+      # 设备 profile 不自己猜：从上游 defconfig 里读，并要求有且只有一个。
+      - name: Load defconfig and detect device profile
+        working-directory: openwrt
+        run: |
+          set -euo pipefail
+          cp "defconfig/$CONFIG_FILE" .config
+          mapfile -t devices < <(grep -E '^CONFIG_TARGET_.*_DEVICE_.*=y$' .config || true)
+          if [ "${#devices[@]}" -ne 1 ]; then
+            echo "::error::defconfig 里选中的设备不是恰好一个，请人工确认："
+            printf '%s\n' "${devices[@]:-（无）}"
+            exit 1
+          fi
+          PROFILE="$(echo "${devices[0]}" | sed -E 's/.*_DEVICE_(.*)=y/\1/')"
+          case "$PROFILE" in
+            *ax6000*) ;;
+            *) echo "::error::检测到的 profile 不是 AX6000：$PROFILE"; exit 1 ;;
+          esac
+          echo "设备 profile: $PROFILE"
+          echo "PROFILE=$PROFILE" >> "$GITHUB_ENV"
+
+      # 精准修改与 profile 对应的那一个 DTS：
+      # - 找不到文件、匹配不到分区、或发现是带 ubi1/overlay 的原厂布局，
+      #   一律直接失败，绝不带着错误分区继续编译。
+      - name: Force 490M UBI layout
+        working-directory: openwrt
+        run: |
+          set -euo pipefail
+          python3 - <<'PY'
+          import os, re, sys
+          from pathlib import Path
+
+          profile = os.environ["PROFILE"]
+          cands = list(Path("target/linux/mediatek").rglob(f"*{profile}.dts"))
+          if len(cands) != 1:
+              print(f"::error::与 profile {profile} 对应的 DTS 应恰好一个，实际找到 {len(cands)} 个：")
+              for c in cands:
+                  print(" ", c)
+              print("所有 ax6000 相关 DTS：")
+              for c in sorted(Path("target/linux/mediatek").rglob("*ax6000*.dts*")):
+                  print(" ", c)
+              sys.exit(1)
+
+          p = cands[0]
+          text = p.read_text()
+          print(f"修改 DTS: {p}")
+
+          # 原厂布局在 0x600000 之后还有 ubi1 / overlay 分区，
+          # 把 ubi 扩到 490M 会与它们重叠，这种布局不能这样改。
+          offsets = [int(x, 16) for x in re.findall(r"partition@([0-9a-fA-F]+)\s*\{", text)]
+          overlap = [hex(o) for o in offsets if 0x600000 < o < 0x1F000000]
+          if overlap:
+              print(f"::error::该 DTS 在 ubi 之后还有分区 {overlap}，疑似原厂布局，拒绝扩容")
+              sys.exit(1)
+
+          patterns = [
+              # reg = <0x600000 0x...>;
+              r"(partition@600000\s*\{[^}]*?\breg\s*=\s*<0x0*600000\s+)0x[0-9a-fA-F]+(\s*>)",
+              # reg = <0x0 0x600000 0x0 0x...>;
+              r"(partition@600000\s*\{[^}]*?\breg\s*=\s*<0x0+\s+0x0*600000\s+0x0+\s+)0x[0-9a-fA-F]+(\s*>)",
+          ]
+          new_text, count = text, 0
+          for pat in patterns:
+              new_text, n = re.subn(pat, r"\g<1>0x1ea00000\g<2>", text)
+              if n:
+                  count = n
+                  break
+          if count != 1:
+              print("::error::没有恰好匹配到 partition@600000 的 reg，拒绝继续")
+              m = re.search(r"partition@600000.{0,300}", text, re.S)
+              print(m.group(0) if m else "（文件里没有 partition@600000）")
+              sys.exit(1)
+
+          p.write_text(new_text)
+          for line in new_text.splitlines():
+              if "0x1ea00000" in line:
+                  print("修改后:", line.strip())
+          PY
+
+      # 同步放大镜像大小上限（留足 UBI 开销余量，取 450MiB），
+      # 否则插件多了会在打包阶段因超过原 110M 上限而失败。
+      - name: Raise IMAGE_SIZE for 490M layout
+        working-directory: openwrt
+        run: |
+          set -euo pipefail
+          python3 - <<'PY'
+          import os, re
+          from pathlib import Path
+
+          profile = os.environ["PROFILE"]
+          mk = Path("target/linux/mediatek/image/filogic.mk")
+          text = mk.read_text()
+          m = re.search(
+              rf"(define Device/{re.escape(profile)}\n)(.*?)(\nendef)",
+              text, re.S,
+          )
+          if not m:
+              print(f"::warning::filogic.mk 里没找到 Device/{profile} 定义，跳过 IMAGE_SIZE 修改")
+              raise SystemExit(0)
+          block = m.group(2)
+          size_m = re.search(r"(IMAGE_SIZE\s*:=\s*)(\d+)k", block)
+          if size_m:
+              old = int(size_m.group(2))
+              if old < 460800:
+                  block = block[:size_m.start()] + f"{size_m.group(1)}460800k" + block[size_m.end():]
+                  print(f"IMAGE_SIZE: {old}k -> 460800k")
+              else:
+                  print(f"IMAGE_SIZE 已是 {old}k，不修改")
+          else:
+              block = block + "\n  IMAGE_SIZE := 460800k"
+              print("IMAGE_SIZE: （无） -> 460800k")
+          mk.write_text(text[:m.start()] + m.group(1) + block + m.group(3) + text[m.end():])
+          PY
+
+      - name: Customize config
+        working-directory: openwrt
+        run: |
+          set -euo pipefail
+
+          # 先删掉这些包在 defconfig 里的旧行，避免重复/冲突条目
+          for p in luci-app-openclash luci-app-oaf appfilter kmod-oaf \
+                   luci-app-upnp miniupnpd-nftables luci-app-autoreboot \
+                   luci-app-autotimeset luci-theme-argon luci-app-argon-config \
+                   luci-app-filebrowser luci-app-store luci-app-quickstart \
+                   xz-utils luci-app-ddns-go ddns-go luci-app-firewall \
+                   luci-app-package-manager luci-app-opkg luci-app-ttyd \
+                   curl wget-ssl htop nano-full openssh-sftp-server \
+                   zram-swap kmod-zram kmod-nft-offload \
+                   kmod-mediatek_hnat kmod-warp; do
+            sed -i "/^CONFIG_PACKAGE_${p}=/d; /^# CONFIG_PACKAGE_${p} is not set/d" .config
+          done
+          sed -i '/^CONFIG_CCACHE=/d; /^# CONFIG_CCACHE is not set/d' .config
+          sed -i '/^CONFIG_LUCI_LANG_zh_Hans=/d; /^# CONFIG_LUCI_LANG_zh_Hans is not set/d' .config
+
+          # 插件清单（除基础功能外，只加需求里这几样，不多塞）：
+          #   科学上网 OpenClash / OAF / UPnP / 定时重启 / Argon 主题 /
+          #   文件管理器 / iStore / ddns-go
+          cat >> .config <<'EOF'
+          CONFIG_CCACHE=y
+          # LuCI 语言符号是 zh_Hans（生成的语言包后缀才是 zh-cn）
+          CONFIG_LUCI_LANG_zh_Hans=y
+
+          # 科学上网：OpenClash
+          CONFIG_PACKAGE_luci-app-openclash=y
+
+          # OAF 应用过滤（LuCI 界面 + 用户态服务 + 内核模块，三个都要）
+          CONFIG_PACKAGE_luci-app-oaf=y
+          CONFIG_PACKAGE_appfilter=y
+          CONFIG_PACKAGE_kmod-oaf=y
+
+          # UPnP
+          CONFIG_PACKAGE_luci-app-upnp=y
+          CONFIG_PACKAGE_miniupnpd-nftables=y
+
+          # 定时重启（用 ImmortalWrt 官方 feed 里维护中的 autoreboot，
+          # 不用多年未更新的第三方 autotimeset）
+          CONFIG_PACKAGE_luci-app-autoreboot=y
+
+          # Argon 主题（25.12 版已内置配置功能，不要再加旧的 argon-config）
+          CONFIG_PACKAGE_luci-theme-argon=y
+
+          # 文件管理器
+          CONFIG_PACKAGE_luci-app-filebrowser=y
+
+          # iStore
+          # xz-utils 必须显式选中，否则 luci-app-store 会被
+          # Kconfig 约束静默隐藏、选不上。
+          CONFIG_PACKAGE_xz-utils=y
+          CONFIG_PACKAGE_luci-app-store=y
+
+          # ddns-go
+          CONFIG_PACKAGE_luci-app-ddns-go=y
+          CONFIG_PACKAGE_ddns-go=y
+
+          # 硬件加速（闭源 HNAT + WED/WARP + nftables flow offload 支持）
+          CONFIG_PACKAGE_kmod-mediatek_hnat=y
+          CONFIG_PACKAGE_kmod-warp=y
+          CONFIG_PACKAGE_kmod-nft-offload=y
+
+          # 基础功能
+          # 25.12 包管理器是 apk，LuCI 软件页是 package-manager，不是 opkg
+          CONFIG_PACKAGE_luci-app-firewall=y
+          CONFIG_PACKAGE_luci-app-package-manager=y
+          # 网页终端（保留）
+          CONFIG_PACKAGE_luci-app-ttyd=y
+          CONFIG_PACKAGE_curl=y
+          CONFIG_PACKAGE_wget-ssl=y
+
+          # 明确不要的东西（2G 内存不需要 zram；其余为非必需插件）
+          # CONFIG_PACKAGE_luci-app-quickstart is not set
+          # CONFIG_PACKAGE_luci-app-autotimeset is not set
+          # CONFIG_PACKAGE_htop is not set
+          # CONFIG_PACKAGE_nano-full is not set
+          # CONFIG_PACKAGE_openssh-sftp-server is not set
+          # CONFIG_PACKAGE_zram-swap is not set
+          # CONFIG_PACKAGE_kmod-zram is not set
+          EOF
+
+          # 默认主题设为 Argon（首次启动时生效）
+          mkdir -p files/etc/uci-defaults
+          cat > files/etc/uci-defaults/99-argon-theme <<'EOF'
+          #!/bin/sh
+          uci set luci.main.mediaurlbase='/luci-static/argon'
+          uci commit luci
+          exit 0
+          EOF
+          chmod +x files/etc/uci-defaults/99-argon-theme
+
+          # 默认开启软件 + 硬件 Flow Offload（MT7986 PPE 硬件转发）
+          # 注意：硬件加速的连接会绕过 CPU/防火墙规则链，
+          # 若 OpenClash 分流或 OAF 识别出现异常，可在
+          # 网络 -> 防火墙 -> 路由/NAT 卸载 里关掉硬件加速再试。
+          cat > files/etc/uci-defaults/99-flow-offload <<'EOF'
+          #!/bin/sh
+          uci set firewall.@defaults[0].flow_offloading='1'
+          uci set firewall.@defaults[0].flow_offloading_hw='1'
+          uci commit firewall
+          exit 0
+          EOF
+          chmod +x files/etc/uci-defaults/99-flow-offload
+
+          # 管理后台地址改为 192.168.6.1
+          cat > files/etc/uci-defaults/99-lan-ip <<'EOF'
+          #!/bin/sh
+          uci set network.lan.ipaddr='192.168.6.1'
+          uci set network.lan.netmask='255.255.255.0'
+          uci commit network
+          exit 0
+          EOF
+          chmod +x files/etc/uci-defaults/99-lan-ip
+
+          make defconfig
+
+      # defconfig 对不存在/依赖不满足的包是静默删除的，
+      # 所以必须逐个验证想要的包真的选上了，缺任何一个就直接失败。
+      - name: Verify config
+        working-directory: openwrt
+        run: |
+          set -euo pipefail
+          echo "===== 设备 ====="
+          grep -E '^CONFIG_TARGET_.*_DEVICE_.*=y$' .config
+          # 兼容单 profile 与 multi-profile 两种配置写法
+          if ! grep -qx "CONFIG_TARGET_mediatek_filogic_DEVICE_${PROFILE}=y" .config \
+             && ! grep -qx "CONFIG_TARGET_DEVICE_mediatek_filogic_DEVICE_${PROFILE}=y" .config; then
+            echo "::error::defconfig 后设备 profile 不是 $PROFILE"
+            exit 1
+          fi
+
+          required=(
+            luci-app-openclash
+            luci-app-oaf appfilter kmod-oaf
+            luci-app-upnp miniupnpd-nftables
+            luci-app-autoreboot
+            luci-theme-argon
+            luci-app-filebrowser
+            xz-utils luci-app-store
+            luci-app-ddns-go ddns-go
+            luci-app-firewall luci-app-package-manager luci-app-ttyd
+            curl wget-ssl
+            # 闭源驱动 + 硬件加速（上游 defconfig 自带，这里强制验证存在）
+            kmod-mt_wifi luci-app-mtwifi-cfg kmod-mediatek_hnat kmod-warp
+            kmod-nft-offload
+          )
+          missing=()
+          for p in "${required[@]}"; do
+            grep -qx "CONFIG_PACKAGE_${p}=y" .config || missing+=("$p")
+          done
+          if [ "${#missing[@]}" -ne 0 ]; then
+            echo "::error::以下包没有被选上（不存在或依赖不满足），已中止，避免编出缺插件的固件："
+            printf '  - %s\n' "${missing[@]}"
+            echo "排查方向：对应 feed 是否追加成功、包名在 25.12 是否改名、依赖是否冲突。"
+            exit 1
+          fi
+          echo "全部 ${#required[@]} 个必需包均已选中 ✔"
+
+      - name: Download packages
+        working-directory: openwrt
+        run: |
+          set -euo pipefail
+          make download -j8
+          find dl -type f -size -1024c -print -delete
+          # 被删掉的残缺文件重新下载一次
+          make download -j8
+
+      # 编译输出写到日志文件，避免几万行刷屏被 GitHub 截断；
+      # 每 5 分钟打印一次进度，失败时只显示最后 300 行。
+      - name: Compile firmware
+        working-directory: openwrt
+        run: |
+          set -euo pipefail
+          ccache -M 2G || true
+          make -j"$(nproc)" > ../build.log 2>&1 &
+          pid=$!
+          minutes=0
+          while kill -0 "$pid" 2>/dev/null; do
+            sleep 60
+            minutes=$((minutes + 1))
+            if [ $((minutes % 5)) -eq 0 ]; then
+              echo "[$(date +%H:%M:%S)] 编译中，已运行 ${minutes} 分钟，日志 $(wc -l < ../build.log) 行"
+              tail -n 2 ../build.log || true
+            fi
+          done
+          if ! wait "$pid"; then
+            echo "::error::并行编译失败，最后 300 行日志如下，单线程重跑定位错误"
+            tail -n 300 ../build.log || true
+            if ! make -j1 V=s > ../build-single.log 2>&1; then
+              echo "::error::单线程编译也失败，最后 300 行日志如下"
+              tail -n 300 ../build-single.log || true
+              exit 1
+            fi
+          fi
+          echo "编译完成，日志共 $(wc -l < ../build.log) 行"
+          ccache -s || true
+          df -h /
+
+      # 只打包 sysupgrade 镜像 + 校验和 + 实际生效的配置，
+      # 不打包 initramfs/factory/bl2/fip，避免刷错文件。
+      - name: Organize artifacts
+        working-directory: openwrt
+        run: |
+          set -euo pipefail
+          src_dir="bin/targets/mediatek/filogic"
+          mapfile -t images < <(find "$src_dir" -maxdepth 1 -type f \
+            -name "*${PROFILE}*squashfs-sysupgrade.*" | sort)
+          if [ "${#images[@]}" -ne 1 ]; then
+            echo "::error::sysupgrade 镜像应恰好一个，实际 ${#images[@]} 个："
+            printf '%s\n' "${images[@]:-（无）}"
+            ls -lh "$src_dir" || true
+            exit 1
+          fi
+          mkdir -p artifacts
+          cp "${images[0]}" artifacts/
+          cp "$src_dir"/*.manifest artifacts/ 2>/dev/null || true
+          cp "$src_dir"/config.buildinfo artifacts/ 2>/dev/null || true
+          cp .config artifacts/ax6000-490m.config
+          (cd artifacts && sha256sum -- * > sha256sums.txt)
+          ls -lh artifacts/
+          {
+            echo "## AX6000 490M 固件"
+            echo ""
+            echo "- 设备 profile: \`$PROFILE\`"
+            echo "- 刷机文件: \`$(basename "${images[0]}")\`"
+            echo "- 适用前提: 512MB 闪存硬改机 + U-Boot 选 512rom-490m 布局"
+            echo "- 只刷 sysupgrade 文件，不要刷 initramfs/factory"
+            echo "- 管理后台: http://192.168.6.1"
+          } >> "$GITHUB_STEP_SUMMARY"
+
+      - name: Upload firmware
+        uses: actions/upload-artifact@v4
+        with:
+          name: AX6000-25.12-Closed-490M-${{ github.run_number }}
+          path: openwrt/artifacts/*
+          if-no-files-found: error
+          retention-days: 15
+
+      - name: Upload build logs on failure
+        if: failure()
+        uses: actions/upload-artifact@v4
+        with:
+          name: AX6000-build-logs-${{ github.run_number }}
+          path: |
+            build.log
+            build-single.log
+            openwrt/logs/
+          if-no-files-found: ignore
+          retention-days: 3
 
