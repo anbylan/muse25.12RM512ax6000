@@ -88,12 +88,12 @@ jobs:
               echo "feed $name 已追加"
             fi
           }
-          # 只加必需的三个 feed：OpenClash、iStore、ddns-go。
-          # 不加 nas/nas_luci（那是 QuickStart 用的，已明确不要，
-          # 多加 feed 只会增加同名包冲突的概率）。
-          add_feed openclash "https://github.com/vernesong/OpenClash.git;dev"
-          add_feed istore    "https://github.com/linkease/istore.git;main"
-          add_feed ddnsgo    "https://github.com/sirpdboy/luci-app-ddns-go.git;main"
+          # 只加 iStore 一个 feed。
+          # OpenClash 和 ddns-go 在 ImmortalWrt 25.12 的 luci/packages feed 里
+          # 已经有了，再加第三方 feed 也覆盖不了先装的同名包，
+          # 只会增加冲突和不确定性，所以直接用官方 feed 的版本。
+          # 不加 nas/nas_luci（那是 QuickStart 用的，已明确不要）。
+          add_feed istore "https://github.com/linkease/istore.git;main"
           echo "===== feeds.conf.default ====="
           cat feeds.conf.default
 
@@ -117,24 +117,35 @@ jobs:
             https://github.com/destan19/OpenAppFilter.git package/OpenAppFilter
           echo "OpenAppFilter: $(git -C package/OpenAppFilter rev-parse HEAD)"
 
-      # 设备 profile 不自己猜：从上游 defconfig 里读，并要求有且只有一个。
+      # 上游 defconfig 是 multi-profile 全设备配置，这里收敛到 ax6000-mtkuboot 单设备。
       - name: Load defconfig and detect device profile
         working-directory: openwrt
         run: |
           set -euo pipefail
           cp "defconfig/$CONFIG_FILE" .config
-          mapfile -t devices < <(grep -E '^CONFIG_TARGET_.*_DEVICE_.*=y$' .config || true)
-          if [ "${#devices[@]}" -ne 1 ]; then
-            echo "::error::defconfig 里选中的设备不是恰好一个，请人工确认："
-            printf '%s\n' "${devices[@]:-（无）}"
+          # chasey 的 mt7986-ax6000.config 实际是 multi-profile 配置，
+          # 一次选了全部 MT7986 设备（含 ax6000 的 stock/ubootmod/mtkuboot 三种布局）。
+          # 我们只要 mtkuboot 布局（对应 512rom-490m 的 U-Boot），
+          # 所以先确认它在 defconfig 里，再把配置收敛成单设备，
+          # 否则会把二十多台机器的固件全编一遍。
+          PROFILE="xiaomi_redmi-router-ax6000-mtkuboot"
+          if ! grep -qx "CONFIG_TARGET_DEVICE_mediatek_filogic_DEVICE_${PROFILE}=y" .config \
+             && ! grep -qx "CONFIG_TARGET_mediatek_filogic_DEVICE_${PROFILE}=y" .config; then
+            echo "::error::defconfig 里找不到 ${PROFILE}，上游可能改了设备名。ax6000 相关行："
+            grep -i "ax6000" .config || true
             exit 1
           fi
-          PROFILE="$(echo "${devices[0]}" | sed -E 's/.*_DEVICE_(.*)=y/\1/')"
-          case "$PROFILE" in
-            *ax6000*) ;;
-            *) echo "::error::检测到的 profile 不是 AX6000：$PROFILE"; exit 1 ;;
-          esac
-          echo "设备 profile: $PROFILE"
+          sed -i \
+            -e '/^CONFIG_TARGET_MULTI_PROFILE=/d' \
+            -e '/^# CONFIG_TARGET_MULTI_PROFILE is not set/d' \
+            -e '/^CONFIG_TARGET_PER_DEVICE_ROOTFS=/d' \
+            -e '/^# CONFIG_TARGET_PER_DEVICE_ROOTFS is not set/d' \
+            -e '/^CONFIG_TARGET_DEVICE_/d' \
+            -e '/^CONFIG_TARGET_mediatek_filogic_DEVICE_.*=y$/d' \
+            -e '/^# CONFIG_TARGET_mediatek_filogic_DEVICE_.* is not set$/d' \
+            .config
+          echo "CONFIG_TARGET_mediatek_filogic_DEVICE_${PROFILE}=y" >> .config
+          echo "设备 profile: $PROFILE（已由 multi-profile 收敛为单设备）"
           echo "PROFILE=$PROFILE" >> "$GITHUB_ENV"
 
       # 精准修改与 profile 对应的那一个 DTS：
@@ -149,7 +160,11 @@ jobs:
           from pathlib import Path
 
           profile = os.environ["PROFILE"]
-          cands = list(Path("target/linux/mediatek").rglob(f"*{profile}.dts"))
+          # DTS 文件名用连字符（mt7986a-xiaomi-redmi-router-ax6000-mtkuboot.dts），
+          # profile 里是下划线（xiaomi_redmi-router-...），两种写法都试。
+          names = {profile, profile.replace("_", "-")}
+          cands = sorted({p for n in names
+                          for p in Path("target/linux/mediatek").rglob(f"*{n}.dts")})
           if len(cands) != 1:
               print(f"::error::与 profile {profile} 对应的 DTS 应恰好一个，实际找到 {len(cands)} 个：")
               for c in cands:
@@ -206,15 +221,22 @@ jobs:
           from pathlib import Path
 
           profile = os.environ["PROFILE"]
-          mk = Path("target/linux/mediatek/image/filogic.mk")
-          text = mk.read_text()
-          m = re.search(
-              rf"(define Device/{re.escape(profile)}\n)(.*?)(\nendef)",
-              text, re.S,
-          )
+          # mtkuboot 设备定义在 filogic-ext.mk，不在 filogic.mk，
+          # 所以在 image 目录所有 .mk 里找。
+          mk = text = m = None
+          for cand in sorted(Path("target/linux/mediatek/image").glob("*.mk")):
+              t = cand.read_text()
+              mm = re.search(
+                  rf"(define Device/{re.escape(profile)}\n)(.*?)(\nendef)",
+                  t, re.S,
+              )
+              if mm:
+                  mk, text, m = cand, t, mm
+                  break
           if not m:
-              print(f"::warning::filogic.mk 里没找到 Device/{profile} 定义，跳过 IMAGE_SIZE 修改")
-              raise SystemExit(0)
+              print(f"::error::image/*.mk 里没找到 Device/{profile} 定义")
+              raise SystemExit(1)
+          print(f"设备定义在 {mk}")
           block = m.group(2)
           size_m = re.search(r"(IMAGE_SIZE\s*:=\s*)(\d+)k", block)
           if size_m:
@@ -237,9 +259,9 @@ jobs:
 
           # 先删掉这些包在 defconfig 里的旧行，避免重复/冲突条目
           for p in luci-app-openclash luci-app-oaf appfilter kmod-oaf \
-                   luci-app-upnp miniupnpd-nftables luci-app-autoreboot \
+                   luci-app-upnp miniupnpd miniupnpd-nftables luci-app-autoreboot \
                    luci-app-autotimeset luci-theme-argon luci-app-argon-config \
-                   luci-app-filebrowser luci-app-store luci-app-quickstart \
+                   luci-app-filebrowser filebrowser luci-app-store luci-app-quickstart \
                    xz-utils luci-app-ddns-go ddns-go luci-app-firewall \
                    luci-app-package-manager luci-app-opkg luci-app-ttyd \
                    curl wget-ssl htop nano-full openssh-sftp-server \
@@ -277,8 +299,9 @@ jobs:
           # Argon 主题（25.12 版已内置配置功能，不要再加旧的 argon-config）
           CONFIG_PACKAGE_luci-theme-argon=y
 
-          # 文件管理器
+          # 文件管理器（LuCI 界面不带二进制，filebrowser 本体要单独选）
           CONFIG_PACKAGE_luci-app-filebrowser=y
+          CONFIG_PACKAGE_filebrowser=y
 
           # iStore
           # xz-utils 必须显式选中，否则 luci-app-store 会被
@@ -370,7 +393,7 @@ jobs:
             luci-app-upnp miniupnpd-nftables
             luci-app-autoreboot
             luci-theme-argon
-            luci-app-filebrowser
+            luci-app-filebrowser filebrowser
             xz-utils luci-app-store
             luci-app-ddns-go ddns-go
             luci-app-firewall luci-app-package-manager luci-app-ttyd
@@ -482,4 +505,3 @@ jobs:
             openwrt/logs/
           if-no-files-found: ignore
           retention-days: 3
-
