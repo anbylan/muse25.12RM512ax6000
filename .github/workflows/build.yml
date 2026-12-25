@@ -433,12 +433,33 @@ jobs:
           make -j"$(nproc)" > ../build.log 2>&1 &
           pid=$!
           minutes=0
+          last_lines=0
+          stall=0
           while kill -0 "$pid" 2>/dev/null; do
             sleep 60
             minutes=$((minutes + 1))
+            lines=$(wc -l < ../build.log)
+            if [ "$lines" -eq "$last_lines" ]; then
+              stall=$((stall + 1))
+            else
+              stall=0
+              last_lines=$lines
+            fi
             if [ $((minutes % 5)) -eq 0 ]; then
-              echo "[$(date +%H:%M:%S)] 编译中，已运行 ${minutes} 分钟，日志 $(wc -l < ../build.log) 行"
+              echo "[$(date +%H:%M:%S)] 编译中，已运行 ${minutes} 分钟，日志 ${lines} 行"
               tail -n 2 ../build.log || true
+            fi
+            # 日志 20 分钟没增长判定为卡死：打印进程现场后主动失败，
+            # 让日志 artifact 上传，而不是白等几小时。
+            if [ "$stall" -ge 20 ]; then
+              echo "::error::编译日志已 ${stall} 分钟无增长，判定卡死，进程现场："
+              ps -eo pid,ppid,etime,pcpu,comm,args --sort=-pcpu | head -30 || true
+              echo "----- build.log 最后 100 行 -----"
+              tail -n 100 ../build.log || true
+              kill "$pid" 2>/dev/null || true
+              sleep 5
+              kill -9 "$pid" 2>/dev/null || true
+              exit 1
             fi
           done
           if ! wait "$pid"; then
@@ -495,7 +516,7 @@ jobs:
           retention-days: 15
 
       - name: Upload build logs on failure
-        if: failure()
+        if: failure() || cancelled()
         uses: actions/upload-artifact@v4
         with:
           name: AX6000-build-logs-${{ github.run_number }}
